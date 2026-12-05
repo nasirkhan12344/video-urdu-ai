@@ -1,0 +1,21 @@
+# Video Urdu AI backend — Render Blueprint (free tier, no bank card needed)
+# Deploy: push this repo to GitHub -> render.com -> New -> Blueprint -> pick the repo.
+# Render builds backend/Dockerfile and gives a public https:// URL.
+# Enter OPENAI_API_KEY + GEMINI_API_KEY in Render's Environment tab (never in code/chat).
+services:
+  - type: web
+    name: video-urdu-ai-backend
+    env: docker
+    plan: free
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    healthCheckPath: /health
+    envVars:
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: TRANSLATION_MODEL
+        value: gpt-5.6-luna
+      - key: TRANSCRIPTION_MODEL
+        value: whisper-1
