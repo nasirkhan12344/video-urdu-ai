@@ -426,7 +426,9 @@ def extract_audio(video: UploadFile = File(...)):
         raise HTTPException(500, "FFmpeg and FFprobe must be installed on the server")
     suffix = Path(video.filename or "video.mp4").suffix.lower()
     if suffix not in ALLOWED_EXTENSIONS:
-        raise HTTPException(400, "Unsupported video type")
+        # Some phones/downloads give video files odd names (e.g. "video.mp4.36130").
+        # Save with a .mp4 suffix and let ffprobe decide from the content.
+        suffix = ".mp4"
 
     job_id = uuid.uuid4().hex
     source_path = job_file(job_id, suffix)
