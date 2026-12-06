@@ -1,7 +1,8 @@
-"""Video Urdu AI v3.0 - mobile-first dubbing pipeline starter.
+"""Video Urdu AI v3.3 - mobile-first dubbing pipeline starter.
 
-This service keeps the uploaded video, extracts audio, transcribes with timestamps,
-translates each segment, synthesizes Urdu/Pashto voice segments with Gemini
+This service keeps the uploaded video, extracts audio, transcribes with timestamps
+using local Faster-Whisper (no API key, no billing), translates each segment
+with Gemini, synthesizes Urdu/Pashto voice segments with Gemini
 text-to-speech, then muxes the new voice and optional soft subtitles into an MP4.
 """
 from __future__ import annotations
@@ -19,7 +20,7 @@ from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-APP_VERSION = "3.2"
+APP_VERSION = "3.3"
 ROOT = Path(__file__).resolve().parent
 WORK = Path(os.getenv("WORK_DIR", str(ROOT / "work"))).resolve()
 WORK.mkdir(parents=True, exist_ok=True)
@@ -47,6 +48,16 @@ VOICE_MAP = {
 
 GEMINI_TTS_MODEL = "gemini-2.5-flash-preview-tts"
 GEMINI_TTS_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_TTS_MODEL}:generateContent"
+
+# Gemini text generation (translation). Same REST style as the TTS helper:
+# generateContent with the x-goog-api-key header, stdlib urllib only.
+GEMINI_TEXT_MODEL = "gemini-2.5-flash"
+GEMINI_TEXT_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_TEXT_MODEL}:generateContent"
+
+# Local transcription (Faster-Whisper). Runs on this server: no API key, no
+# billing. Override with WHISPER_MODEL=tiny if the container is short on RAM.
+WHISPER_MODEL_NAME = os.getenv("WHISPER_MODEL", "base")
+WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
 
 app = FastAPI(title="Video Urdu AI", version=APP_VERSION)
 
@@ -162,15 +173,84 @@ def build_srt(segments: list[dict]) -> str:
     return "\n\n".join(blocks) + "\n"
 
 
-def get_openai_client():
-    key = os.getenv("OPENAI_API_KEY")
+def get_gemini_key() -> str:
+    """Gemini API key from the environment only; never stored anywhere by
+    this service. The same key already powers TTS on this server."""
+    key = os.getenv("GEMINI_API_KEY")
     if not key:
-        raise HTTPException(503, "Translation/transcription is not configured on the server")
-    try:
-        from openai import OpenAI
-        return OpenAI(api_key=key)
-    except Exception as exc:
-        raise HTTPException(503, "OpenAI SDK is not installed correctly") from exc
+        raise HTTPException(503, "Translation is not configured on the server; add GEMINI_API_KEY")
+    return key
+
+
+def _extract_gemini_text(body: dict) -> str | None:
+    """Return the text from a Gemini generateContent response, or None."""
+    for candidate in body.get("candidates", []) or []:
+        for part in (candidate.get("content", {}) or {}).get("parts", []) or []:
+            text = part.get("text")
+            if text:
+                return text
+    return None
+
+
+def _gemini_text_generate(prompt: str, api_key: str, *, json_mode: bool) -> str:
+    """One Gemini text request (generateContent REST, same style as the TTS
+    helper: stdlib urllib, x-goog-api-key header). Retries ONCE on 429 —
+    the free tier rate-limits, and the provider's Retry-After header is
+    honoured when present (capped at 60s)."""
+    import time
+    import urllib.error
+    import urllib.request
+
+    generation_config: dict = {"temperature": 0.2}
+    if json_mode:
+        generation_config["responseMimeType"] = "application/json"
+    payload = json.dumps({
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": generation_config,
+    }).encode("utf-8")
+    last_error: Exception | None = None
+    for attempt in range(2):
+        request = urllib.request.Request(
+            GEMINI_TEXT_URL,
+            data=payload,
+            headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=120) as response:
+                body = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            last_error = exc
+            if exc.code == 429 and attempt == 0:
+                delay = 10.0
+                try:
+                    delay = max(delay, float(exc.headers.get("Retry-After", "0") or 0))
+                except (ValueError, TypeError):
+                    pass
+                time.sleep(min(delay, 60))
+                continue
+            raise HTTPException(502, "Translation provider request failed") from exc
+        except Exception as exc:
+            raise HTTPException(502, "Translation provider request failed") from exc
+        text = _extract_gemini_text(body)
+        if text:
+            return text
+        last_error = RuntimeError("empty Gemini reply")
+        if attempt == 0:
+            time.sleep(10)
+            continue
+        raise HTTPException(502, "Translation provider returned an empty reply") from last_error
+    raise HTTPException(502, "Translation provider request failed") from last_error
+
+
+def translate_text_with_gemini(text: str, target: str) -> str:
+    api_key = get_gemini_key()
+    language_names = {"ur": "Urdu", "ps": "Pashto", "en": "English"}
+    prompt = (
+        f"Translate into natural spoken {language_names[target]}. "
+        "Keep meaning and tone. Return only the translation.\n\n" + text
+    )
+    return _gemini_text_generate(prompt, api_key, json_mode=False).strip()
 
 
 def has_video_stream(path: Path) -> bool:
@@ -181,31 +261,20 @@ def has_video_stream(path: Path) -> bool:
     return proc.returncode == 0 and bool(proc.stdout.strip())
 
 
-def translate_segments_with_openai(segments: list[dict], target: str) -> list[dict]:
-    client = get_openai_client()
+def translate_segments_with_gemini(segments: list[dict], target: str) -> list[dict]:
+    api_key = get_gemini_key()
     language_name = "Urdu" if target == "ur" else "Pashto"
     payload = [{"id": s["id"], "text": s["text"]} for s in segments]
-    model = os.getenv("TRANSLATION_MODEL", "gpt-5.6-luna")
+    prompt = (
+        f"Translate every item into natural spoken {language_name}. "
+        "Keep meaning, names, and tone. Make each line concise for dubbing and subtitles. "
+        "Return only valid JSON in this exact shape: "
+        '{"translations":[{"id":"same id","text":"translated line"}]}. '
+        "Do not omit, merge, reorder, or invent items.\n\n"
+        + json.dumps(payload, ensure_ascii=False)
+    )
     try:
-        result = client.chat.completions.create(
-            model=model,
-            temperature=0.2,
-            response_format={"type": "json_object"},
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        f"Translate every item into natural spoken {language_name}. "
-                        "Keep meaning, names, and tone. Make each line concise for dubbing and subtitles. "
-                        "Return only valid JSON in this exact shape: "
-                        '{"translations":[{"id":"same id","text":"translated line"}]}. '
-                        "Do not omit, merge, reorder, or invent items."
-                    ),
-                },
-                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
-            ],
-        )
-        raw = result.choices[0].message.content or "{}"
+        raw = _gemini_text_generate(prompt, api_key, json_mode=True)
         parsed = json.loads(raw)
         translations = parsed.get("translations", [])
         translated_by_id = {str(item["id"]): str(item["text"]).strip() for item in translations}
@@ -417,6 +486,8 @@ def health():
         "ffprobe": shutil.which("ffprobe") is not None,
         "openai_configured": bool(os.getenv("OPENAI_API_KEY")),
         "gemini_tts_configured": bool(os.getenv("GEMINI_API_KEY")),
+        "transcription": "faster-whisper-local",
+        "translation": "gemini",
     }
 
 
@@ -478,18 +549,49 @@ def get_audio(job_id: str):
 TRANSCRIPTION_CHUNK_SECONDS = int(os.getenv("TRANSCRIPTION_CHUNK_SECONDS", "480"))
 
 
-def transcribe_one_file(client, audio_path: Path, language: str | None, model: str):
-    with audio_path.open("rb") as handle:
-        kwargs = {"file": handle, "model": model, "response_format": "verbose_json", "timestamp_granularities": ["segment"]}
-        if language:
-            kwargs["language"] = language
-        return client.audio.transcriptions.create(**kwargs)
+def _load_whisper_model():
+    """Load the local Faster-Whisper model (downloaded once, then cached on
+    disk). No API key, no billing — transcription runs on this server."""
+    from faster_whisper import WhisperModel
+    return WhisperModel(WHISPER_MODEL_NAME, device="cpu", compute_type=WHISPER_COMPUTE_TYPE)
 
 
-def transcribe_audio_in_chunks(audio: Path, language: str | None, client, model: str) -> dict:
-    """Transcribe small files directly; split large files and restore global timestamps."""
+def transcribe_one_file(model, audio_path: Path, language: str | None) -> dict:
+    """Transcribe one audio file with local Faster-Whisper. Returns the same
+    shape the old provider helper returned: text, detected language, and
+    segments with start/end/text."""
+    kwargs: dict = {}
+    if language:
+        kwargs["language"] = language
+    segments_iter, info = model.transcribe(str(audio_path), **kwargs)
+    segments = []
+    texts = []
+    for segment in segments_iter:
+        line = (segment.text or "").strip()
+        if line:
+            texts.append(line)
+            segments.append({
+                "start": float(segment.start),
+                "end": float(segment.end),
+                "text": line,
+            })
+    return {
+        "text": " ".join(texts),
+        "language": getattr(info, "language", None) or language,
+        "segments": segments,
+    }
+
+
+def transcribe_audio_in_chunks(audio: Path, language: str | None, model=None) -> dict:
+    """Transcribe small files directly; split large files and restore global timestamps.
+
+    `model` is injectable for tests; when omitted the local Faster-Whisper
+    model is loaded once for the whole file.
+    """
+    if model is None:
+        model = _load_whisper_model()
     if audio.stat().st_size <= MAX_AUDIO_BYTES:
-        results = [(0.0, transcribe_one_file(client, audio, language, model))]
+        results = [(0.0, transcribe_one_file(model, audio, language))]
         chunk_count = 1
     else:
         if not shutil.which("ffmpeg"):
@@ -506,7 +608,7 @@ def transcribe_audio_in_chunks(audio: Path, language: str | None, client, model:
             for i, chunk in enumerate(chunks):
                 if chunk.stat().st_size > MAX_AUDIO_BYTES:
                     raise HTTPException(413, "One audio chunk still exceeds the transcription provider limit")
-                results.append((i * TRANSCRIPTION_CHUNK_SECONDS, transcribe_one_file(client, chunk, language, model)))
+                results.append((i * TRANSCRIPTION_CHUNK_SECONDS, transcribe_one_file(model, chunk, language)))
             chunk_count = len(chunks)
         finally:
             import shutil as _shutil
@@ -514,15 +616,11 @@ def transcribe_audio_in_chunks(audio: Path, language: str | None, client, model:
 
     segments, texts, detected_language = [], [], language
     for offset, result in results:
-        detected_language = getattr(result, "language", None) or detected_language
-        text_value = (getattr(result, "text", "") or "").strip()
+        detected_language = result.get("language") or detected_language
+        text_value = (result.get("text") or "").strip()
         if text_value:
             texts.append(text_value)
-        for segment in (getattr(result, "segments", None) or []):
-            if hasattr(segment, "model_dump"):
-                segment = segment.model_dump()
-            elif not isinstance(segment, dict):
-                segment = dict(segment)
+        for segment in result.get("segments", []) or []:
             line = str(segment.get("text", "")).strip()
             if line:
                 start = max(0.0, float(segment.get("start", 0)) + offset)
@@ -534,10 +632,8 @@ def transcribe_audio_in_chunks(audio: Path, language: str | None, client, model:
 @app.post("/transcribe/{job_id}")
 def transcribe(job_id: str, language: str | None = "en"):
     audio = require_file(job_file(job_id, ".mp3"), "Extracted audio")
-    client = get_openai_client()
-    model = os.getenv("TRANSCRIPTION_MODEL", "whisper-1")
     try:
-        result = transcribe_audio_in_chunks(audio, language, client, model)
+        result = transcribe_audio_in_chunks(audio, language)
         return {"job_id": job_id, **result, "segment_count": len(result["segments"]), "status": "transcribed"}
     except HTTPException:
         raise
@@ -547,25 +643,15 @@ def transcribe(job_id: str, language: str | None = "en"):
 
 @app.post("/translate")
 def translate_text(payload: TranslateRequest):
-    client = get_openai_client()
-    language_names = {"ur": "Urdu", "ps": "Pashto", "en": "English"}
     try:
-        result = client.chat.completions.create(
-            model=os.getenv("TRANSLATION_MODEL", "gpt-5.6-luna"),
-            temperature=0.2,
-            messages=[
-                {
-                    "role": "system",
-                    "content": f"Translate into natural spoken {language_names[payload.target_language]}. Keep meaning and tone. Return only the translation.",
-                },
-                {"role": "user", "content": payload.text},
-            ],
-        )
+        translation = translate_text_with_gemini(payload.text, payload.target_language)
         return {
-            "translation": (result.choices[0].message.content or "").strip(),
+            "translation": translation,
             "target_language": payload.target_language,
             "status": "translated",
         }
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(502, "Translation provider request failed") from exc
 
@@ -573,7 +659,7 @@ def translate_text(payload: TranslateRequest):
 @app.post("/translate-segments")
 def translate_segments(payload: TranslateSegmentsRequest):
     segments = normalize_segments(payload.segments)
-    translated = translate_segments_with_openai(segments, payload.target_language)
+    translated = translate_segments_with_gemini(segments, payload.target_language)
     return {"target_language": payload.target_language, "segments": translated, "status": "translated"}
 
 

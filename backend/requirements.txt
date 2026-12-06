@@ -1,5 +1,8 @@
 fastapi>=0.115,<1
 uvicorn[standard]>=0.30
 python-multipart>=0.0.9
-openai>=2.0
+faster-whisper>=1.0
+# Pin PyAV: faster-whisper 1.2.1 calls av.open(..., metadata_errors="ignore"),
+# a parameter removed in av 14+. av 12.3.0 is the last known-good line.
+av==12.3.0
 pydantic>=2.7
