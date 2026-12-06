@@ -20,7 +20,7 @@ from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-APP_VERSION = "3.3"
+APP_VERSION = "3.3.1"
 ROOT = Path(__file__).resolve().parent
 WORK = Path(os.getenv("WORK_DIR", str(ROOT / "work"))).resolve()
 WORK.mkdir(parents=True, exist_ok=True)
@@ -51,7 +51,10 @@ GEMINI_TTS_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMI
 
 # Gemini text generation (translation). Same REST style as the TTS helper:
 # generateContent with the x-goog-api-key header, stdlib urllib only.
-GEMINI_TEXT_MODEL = "gemini-2.5-flash"
+# NOTE 2026-12-06: gemini-2.5-flash FAILED live (502 on every call) while
+# gemini-3.8-flash is PROVEN with this same key for text generation
+# (Malgaray AI chat, 2026-12-04 — perfect Pashto). Use 3.8-flash here.
+GEMINI_TEXT_MODEL = "gemini-3.8-flash"
 GEMINI_TEXT_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_TEXT_MODEL}:generateContent"
 
 # Local transcription (Faster-Whisper). Runs on this server: no API key, no
@@ -221,6 +224,11 @@ def _gemini_text_generate(prompt: str, api_key: str, *, json_mode: bool) -> str:
                 body = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             last_error = exc
+            try:
+                err_body = exc.read().decode("utf-8", "replace")[:300]
+            except Exception:
+                err_body = "<unreadable>"
+            print(f"[gemini-text] HTTP {exc.code}: {err_body}", flush=True)
             if exc.code == 429 and attempt == 0:
                 delay = 10.0
                 try:
